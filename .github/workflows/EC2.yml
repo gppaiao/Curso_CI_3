@@ -7,13 +7,17 @@ jobs:
 
   EC2:
     runs-on: ubuntu-latest
+    concurrency: deploy-ec2
     steps:
+    - uses: actions/checkout@v3
+
     - name: Download a Build Artifact
       uses: actions/download-artifact@v8.0.2
       with:
-    # Artifact name
         name: programa
-    - uses: actions/checkout@v3
+
+    - name: Verificar executável
+      run: test -s main
 
     - name: Deploy to Staging server
       uses: easingthemes/ssh-deploy@main
@@ -24,19 +28,74 @@ jobs:
         TARGET: /home/${{ secrets.REMOTE_USER }}
         EXCLUDE: "postgres-data"
 
-    - name: Execute remote SSH commands using password
+    - name: Iniciar API e verificar resposta
       uses: appleboy/ssh-action@v1
+      env:
+        HOST: ${{ secrets.DBHOST }}
+        DBUSER: ${{ secrets.DBUSER }}
+        PASSWORD: ${{ secrets.DBPASSWORD }}
+        DBNAME: ${{ secrets.DBNAME }}
+        DBPORT: ${{ secrets.DBPORT }}
+        DBSSLMODE: require
       with:
         host: ${{ secrets.REMOTE_HOST }}
         username: ${{ secrets.REMOTE_USER }}
         key: ${{ secrets.SSH_PRIVATE_KEY }}
         port: 22
+        envs: HOST,DBUSER,PASSWORD,DBNAME,DBPORT,DBSSLMODE
         script: |
-          export HOST=${{ secrets.DBHOST }}
-          export USER=${{ secrets.DBUSER }}
-          export PASSWORD=${{ secrets.DBPASSWORD }}
-          export DBNAME=${{ secrets.DBNAME }}
-          export DBPORT=${{ secrets.DBPORT }}
-          export PORT=8000
+          set -eu
+          cd -P "$HOME"
+          export USER="$DBUSER" PORT=8000
+          command -v curl >/dev/null
+          test -s main
           chmod +x main
+
+          api_em_execucao() {
+            local executavel
+            executavel=$(readlink "/proc/$1/exe") || return 1
+            [ "$executavel" = "$PWD/main" ] || [ "$executavel" = "$PWD/main (deleted)" ]
+          }
+
+          if [ -f main.pid ]; then
+            pid_anterior=$(cat main.pid)
+            if api_em_execucao "$pid_anterior"; then
+              kill "$pid_anterior"
+              for tentativa in 1 2 3 4 5; do
+                api_em_execucao "$pid_anterior" || break
+                sleep 1
+              done
+              if api_em_execucao "$pid_anterior"; then
+                echo 'A API anterior não encerrou.' >&2
+                exit 1
+              fi
+            fi
+            rm -f main.pid
+          fi
+
+          if (: </dev/tcp/127.0.0.1/8000) 2>/dev/null; then
+            echo 'A porta 8000 já está ocupada.' >&2
+            exit 1
+          fi
+
           nohup ./main > nohup.out 2> nohup.err < /dev/null &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; rm -f main.pid' EXIT
+          printf '%s\n' "$pid" > main.pid
+
+          for tentativa in $(seq 1 20); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo 'A API encerrou durante a inicialização. Consulte nohup.err na EC2.' >&2
+              exit 1
+            fi
+            if status=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 2 http://127.0.0.1:8000/alunos) &&
+               [ "$status" = 200 ] && api_em_execucao "$pid"; then
+              trap - EXIT
+              echo 'API pronta: GET /alunos retornou HTTP 200.'
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo 'A API não respondeu HTTP 200 no prazo. Consulte nohup.err na EC2.' >&2
+          exit 1

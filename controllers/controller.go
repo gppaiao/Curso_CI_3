@@ -17,8 +17,11 @@ func Saudacoes(c *gin.Context) {
 
 func TodosAlunos(c *gin.Context) {
 	var alunos []models.Aluno
-	database.DB.Find(&alunos)
-	c.JSON(200, alunos)
+	if err := database.DB.WithContext(c.Request.Context()).Find(&alunos).Error; err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"erro": "Banco de dados indisponível"})
+		return
+	}
+	c.JSON(http.StatusOK, alunos)
 }
 
 func CriarNovoAluno(c *gin.Context) {
